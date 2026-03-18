@@ -356,7 +356,7 @@ pub fn lex(file: &File) -> Result<TokenStream, LexError> {
 #[cfg(test)]
 mod tests {
     use super::{lex, LexError, TokenKind};
-    use crate::source::{File, FileId};
+    use crate::source::{File, FileId, Span};
     use std::path::PathBuf;
 
     fn test_file(text: &str) -> File {
@@ -367,13 +367,32 @@ mod tests {
         }
     }
 
+    fn token_kinds(text: &str) -> Vec<TokenKind> {
+        lex(&test_file(text))
+            .unwrap()
+            .tokens
+            .into_iter()
+            .map(|token| token.kind)
+            .collect()
+    }
+
+    fn token_span_texts(text: &str) -> Vec<(TokenKind, Span, String)> {
+        let file = test_file(text);
+        let stream = lex(&file).unwrap();
+        stream
+            .tokens
+            .into_iter()
+            .map(|token| {
+                let slice = file.text[token.span.start as usize..token.span.end as usize].to_owned();
+                (token.kind, token.span, slice)
+            })
+            .collect()
+    }
+
     #[test]
     fn lexes_commas_in_lists() {
-        let file = test_file(r#"[ "a", "b" ]"#);
-        let stream = lex(&file).unwrap();
-        let kinds: Vec<_> = stream.tokens.into_iter().map(|token| token.kind).collect();
         assert_eq!(
-            kinds,
+            token_kinds(r#"[ "a", "b" ]"#),
             vec![
                 TokenKind::LBracket,
                 TokenKind::SingleLineString,
@@ -386,18 +405,21 @@ mod tests {
 
     #[test]
     fn lexes_definition_keyword() {
-        let file = test_file("definition compact_hausdorff_space {}");
-        let stream = lex(&file).unwrap();
-        assert_eq!(stream.tokens[0].kind, TokenKind::Definition);
+        assert_eq!(
+            token_kinds("definition compact_hausdorff_space {}"),
+            vec![
+                TokenKind::Definition,
+                TokenKind::Ident,
+                TokenKind::LBrace,
+                TokenKind::RBrace,
+            ]
+        );
     }
 
     #[test]
     fn lexes_semver_as_single_token() {
-        let file = test_file("version: 1.0.0;");
-        let stream = lex(&file).unwrap();
-        let kinds: Vec<_> = stream.tokens.into_iter().map(|token| token.kind).collect();
         assert_eq!(
-            kinds,
+            token_kinds("version: 1.0.0;"),
             vec![TokenKind::Version, TokenKind::Colon, TokenKind::Semver, TokenKind::Semicolon]
         );
     }
@@ -427,6 +449,91 @@ mod tests {
     }
 
     #[test]
+    fn lexes_proof_signature_tokens() {
+        assert_eq!(
+            token_kinds("proof sample_theorem::basic_proof { kind: \"text\"; }"),
+            vec![
+                TokenKind::Proof,
+                TokenKind::Ident,
+                TokenKind::DoubleColon,
+                TokenKind::Ident,
+                TokenKind::LBrace,
+                TokenKind::Kind,
+                TokenKind::Colon,
+                TokenKind::SingleLineString,
+                TokenKind::Semicolon,
+                TokenKind::RBrace,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_all_current_keywords() {
+        assert_eq!(
+            token_kinds(
+                "macro definition theorem name names version id proof proof_ref proofs content text label kind"
+            ),
+            vec![
+                TokenKind::Macro,
+                TokenKind::Definition,
+                TokenKind::Theorem,
+                TokenKind::Name,
+                TokenKind::Names,
+                TokenKind::Version,
+                TokenKind::Id,
+                TokenKind::Proof,
+                TokenKind::ProofRef,
+                TokenKind::Proofs,
+                TokenKind::Content,
+                TokenKind::Text,
+                TokenKind::Label,
+                TokenKind::Kind,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_identifiers_with_underscores_and_digits() {
+        assert_eq!(
+            token_kinds("_internal_name basic_proof theorem_2"),
+            vec![TokenKind::Ident, TokenKind::Ident, TokenKind::Ident]
+        );
+    }
+
+    #[test]
+    fn single_line_string_allows_escaped_quote_and_backslash() {
+        let spans = token_span_texts(r#""quote: \" and slash: \\""#);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].0, TokenKind::SingleLineString);
+        assert_eq!(spans[0].2, r#""quote: \" and slash: \\""#);
+    }
+
+    #[test]
+    fn multiline_string_accepts_crlf_after_opening_delimiter() {
+        assert_eq!(
+            token_kinds("\"\"\"\r\n    hello\r\n    \"\"\""),
+            vec![TokenKind::MultiLineString]
+        );
+    }
+
+    #[test]
+    fn string_token_span_includes_delimiters() {
+        let spans = token_span_texts("\"hello\"");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].0, TokenKind::SingleLineString);
+        assert_eq!(spans[0].2, "\"hello\"");
+    }
+
+    #[test]
+    fn multiline_string_token_span_includes_delimiters() {
+        let text = "\"\"\"\n    hello\n    \"\"\"";
+        let spans = token_span_texts(text);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].0, TokenKind::MultiLineString);
+        assert_eq!(spans[0].2, text);
+    }
+
+    #[test]
     fn rejects_multiline_string_without_immediate_line_terminator() {
         let file = test_file("\"\"\"not allowed\n\"\"\"");
         assert!(matches!(
@@ -442,5 +549,17 @@ mod tests {
             lex(&file),
             Err(LexError::InvalidMultilineStringClose(_))
         ));
+    }
+
+    #[test]
+    fn rejects_unterminated_single_line_string() {
+        let file = test_file("\"unterminated");
+        assert!(matches!(lex(&file), Err(LexError::UnterminatedString(_))));
+    }
+
+    #[test]
+    fn rejects_unterminated_multiline_string() {
+        let file = test_file("\"\"\"\n    unterminated");
+        assert!(matches!(lex(&file), Err(LexError::UnterminatedString(_))));
     }
 }
