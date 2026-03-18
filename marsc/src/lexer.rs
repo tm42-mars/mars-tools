@@ -96,6 +96,9 @@ pub enum LexError {
     UnexpectedChar(char, Span),
     UnterminatedString(Span),
     InvalidSemver(Span),
+    NewlineInSingleLineString(Span),
+    InvalidMultilineStringStart(Span),
+    InvalidMultilineStringClose(Span),
 }
 
 fn consume_digits<I>(char_indices: &mut std::iter::Peekable<I>) -> usize
@@ -163,6 +166,123 @@ where
     ))
 }
 
+fn is_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r')
+}
+
+fn lex_single_line_string<I>(
+    file: &File,
+    start: usize,
+    char_indices: &mut std::iter::Peekable<I>,
+) -> Result<Token, LexError>
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    let mut escape_active = false;
+
+    while let Some((byte_offset, ch)) = char_indices.next() {
+        if escape_active {
+            escape_active = false;
+            continue;
+        }
+
+        match ch {
+            '\\' => escape_active = true,
+            '"' => {
+                let end = byte_offset + 1;
+                return Ok(Token::new(
+                    TokenKind::SingleLineString,
+                    file.id,
+                    start as u32,
+                    (end - start) as u32,
+                ));
+            }
+            c if is_line_terminator(c) => {
+                return Err(LexError::NewlineInSingleLineString(file.span(
+                    start as u32,
+                    byte_offset as u32 + 1,
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    Err(LexError::UnterminatedString(
+        file.span(start as u32, file.text.len() as u32),
+    ))
+}
+
+fn lex_multi_line_string<I>(
+    file: &File,
+    start: usize,
+    char_indices: &mut std::iter::Peekable<I>,
+) -> Result<Token, LexError>
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    match char_indices.next() {
+        Some((_, '\n')) => {}
+        Some((_, '\r')) => {
+            if !matches!(char_indices.peek(), Some((_, '\n'))) {
+                return Err(LexError::InvalidMultilineStringStart(file.span(
+                    start as u32,
+                    (start + 3) as u32,
+                )));
+            }
+            _ = char_indices.next();
+        }
+        _ => {
+            return Err(LexError::InvalidMultilineStringStart(file.span(
+                start as u32,
+                (start + 3) as u32,
+            )));
+        }
+    }
+
+    let mut line_start = start + 3;
+
+    while let Some((byte_offset, ch)) = char_indices.next() {
+        if ch == '\n' {
+            line_start = byte_offset + 1;
+            continue;
+        }
+
+        if ch == '\r' {
+            line_start = if matches!(char_indices.peek(), Some((_, '\n'))) {
+                let (next_offset, _) = char_indices.next().unwrap();
+                next_offset + 1
+            } else {
+                byte_offset + 1
+            };
+            continue;
+        }
+
+        if ch == '"' && matches!(file.text.get(byte_offset..byte_offset + 3), Some("\"\"\"")) {
+            let prefix = &file.text[line_start..byte_offset];
+            if prefix.chars().all(|c| c.is_ascii_whitespace()) {
+                _ = char_indices.next();
+                _ = char_indices.next();
+                let end = byte_offset + 3;
+                return Ok(Token::new(
+                    TokenKind::MultiLineString,
+                    file.id,
+                    start as u32,
+                    (end - start) as u32,
+                ));
+            }
+
+            return Err(LexError::InvalidMultilineStringClose(file.span(
+                line_start as u32,
+                (byte_offset + 3) as u32,
+            )));
+        }
+    }
+
+    Err(LexError::UnterminatedString(
+        file.span(start as u32, file.text.len() as u32),
+    ))
+}
+
 pub fn lex(file: &File) -> Result<TokenStream, LexError> {
     let mut tokens = Vec::<Token>::new();
     let mut char_indices = file.text.char_indices().peekable();
@@ -210,63 +330,12 @@ pub fn lex(file: &File) -> Result<TokenStream, LexError> {
             }
             // Strings
             '"' => {
-                let multiline_string = matches!(
-                    file.text.get(byte_offset..byte_offset + 3),
-                    Some("\"\"\""));
-                let str_start_byte_offset: usize = if multiline_string {
+                if matches!(file.text.get(byte_offset..byte_offset + 3), Some("\"\"\"")) {
                     _ = char_indices.next();
                     _ = char_indices.next();
-                    byte_offset + 3
+                    lex_multi_line_string(file, byte_offset, &mut char_indices)?
                 } else {
-                    byte_offset + 1
-                };
-                let mut escape_active = false;
-                let str_end_byte_offset = loop {
-                    let next = char_indices.peek().copied();
-                    match next {
-                        Some((_, '\\')) => {
-                            _ = char_indices.next();
-                            escape_active = true;
-                        }
-                        Some((next_char_byte_offset, '"')) if !escape_active => {
-                            if !multiline_string {
-                                _ = char_indices.next();
-                                break next_char_byte_offset;
-                            } else if matches!(
-                                file.text.get(next_char_byte_offset..(next_char_byte_offset + 3)),
-                                Some("\"\"\"")
-                            ) {
-                                _ = char_indices.next();
-                                _ = char_indices.next();
-                                _ = char_indices.next();
-                                break next_char_byte_offset + 3;
-                            }
-                        }
-                        Some(_) => {
-                            _ = char_indices.next();
-                            escape_active = false;
-                        }
-                        _ => {
-                            break str_start_byte_offset;
-                        }
-                    }
-                };
-                if str_start_byte_offset == str_end_byte_offset {
-                    return Err(LexError::UnterminatedString(file.span(
-                        str_start_byte_offset as u32,
-                        str_end_byte_offset as u32,
-                    )));
-                } else {
-                    Token::new(
-                        if multiline_string {
-                            TokenKind::MultiLineString
-                        } else {
-                            TokenKind::SingleLineString
-                        },
-                        file.id,
-                        str_start_byte_offset as u32,
-                        (str_end_byte_offset - str_start_byte_offset) as u32,
-                    )
+                    lex_single_line_string(file, byte_offset, &mut char_indices)?
                 }
             }
             c if c.is_ascii_digit() => lex_semver(file, byte_offset, &mut char_indices)?,
@@ -339,5 +408,39 @@ mod tests {
             let file = test_file(text);
             assert!(matches!(lex(&file), Err(LexError::InvalidSemver(_))), "{text}");
         }
+    }
+
+    #[test]
+    fn rejects_newline_in_single_line_string() {
+        let file = test_file("\"hello\nworld\"");
+        assert!(matches!(
+            lex(&file),
+            Err(LexError::NewlineInSingleLineString(_))
+        ));
+    }
+
+    #[test]
+    fn lexes_valid_multiline_string() {
+        let file = test_file("\"\"\"\n    hello\n    \"\"\"");
+        let stream = lex(&file).unwrap();
+        assert_eq!(stream.tokens[0].kind, TokenKind::MultiLineString);
+    }
+
+    #[test]
+    fn rejects_multiline_string_without_immediate_line_terminator() {
+        let file = test_file("\"\"\"not allowed\n\"\"\"");
+        assert!(matches!(
+            lex(&file),
+            Err(LexError::InvalidMultilineStringStart(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_multiline_string_with_closing_delimiter_not_on_own_line() {
+        let file = test_file("\"\"\"\n    hello\"\"\"");
+        assert!(matches!(
+            lex(&file),
+            Err(LexError::InvalidMultilineStringClose(_))
+        ));
     }
 }
