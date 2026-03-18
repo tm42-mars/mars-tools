@@ -7,11 +7,13 @@ pub enum TokenKind {
     RBracket,
     LBrace,
     RBrace,
+    Comma,
     Colon,
     DoubleColon,
     Semicolon,
     // Keywords
     Macro,
+    Definition,
     Theorem,
     Name,
     Names,
@@ -72,6 +74,7 @@ fn is_ident_continue(c: char) -> bool {
 fn is_keyword(s: &str) -> Option<TokenKind> {
     match s {
         "macro" => Some(TokenKind::Macro),
+        "definition" => Some(TokenKind::Definition),
         "theorem" => Some(TokenKind::Theorem),
         "name" => Some(TokenKind::Name),
         "names" => Some(TokenKind::Names),
@@ -92,6 +95,72 @@ fn is_keyword(s: &str) -> Option<TokenKind> {
 pub enum LexError {
     UnexpectedChar(char, Span),
     UnterminatedString(Span),
+    InvalidSemver(Span),
+}
+
+fn consume_digits<I>(char_indices: &mut std::iter::Peekable<I>) -> usize
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    let mut count = 0;
+    while let Some((_, ch)) = char_indices.peek() {
+        if ch.is_ascii_digit() {
+            _ = char_indices.next();
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+fn lex_semver<I>(
+    file: &File,
+    start: usize,
+    char_indices: &mut std::iter::Peekable<I>,
+) -> Result<Token, LexError>
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    let mut components = 1;
+    _ = consume_digits(char_indices);
+
+    while components < 3 {
+        match char_indices.peek().copied() {
+            Some((_, '.')) => {
+                _ = char_indices.next();
+            }
+            _ => {
+                return Err(LexError::InvalidSemver(
+                    file.span(start as u32, start as u32 + 1),
+                ));
+            }
+        }
+
+        if consume_digits(char_indices) == 0 {
+            return Err(LexError::InvalidSemver(file.span(start as u32, start as u32 + 1)));
+        }
+        components += 1;
+    }
+
+    if matches!(char_indices.peek(), Some((_, '.'))) {
+        return Err(LexError::InvalidSemver(file.span(start as u32, start as u32 + 1)));
+    }
+
+    if matches!(char_indices.peek(), Some((_, ch)) if ch.is_ascii_alphabetic() || *ch == '_') {
+        return Err(LexError::InvalidSemver(file.span(start as u32, start as u32 + 1)));
+    }
+
+    let end = char_indices
+        .peek()
+        .map(|(offset, _)| *offset)
+        .unwrap_or(file.text.len());
+    Ok(Token::new(
+        TokenKind::Semver,
+        file.id,
+        start as u32,
+        (end - start) as u32,
+    ))
 }
 
 pub fn lex(file: &File) -> Result<TokenStream, LexError> {
@@ -109,6 +178,7 @@ pub fn lex(file: &File) -> Result<TokenStream, LexError> {
             ']' => Token::new(TokenKind::RBracket, file.id, byte_offset as u32, 1),
             '{' => Token::new(TokenKind::LBrace, file.id, byte_offset as u32, 1),
             '}' => Token::new(TokenKind::RBrace, file.id, byte_offset as u32, 1),
+            ',' => Token::new(TokenKind::Comma, file.id, byte_offset as u32, 1),
             ':' => {
                 if matches!(char_indices.peek(), Some((_, ':'))) {
                     _ = char_indices.next();
@@ -199,7 +269,7 @@ pub fn lex(file: &File) -> Result<TokenStream, LexError> {
                     )
                 }
             }
-            // TODO: Semver
+            c if c.is_ascii_digit() => lex_semver(file, byte_offset, &mut char_indices)?,
             _ => {
                 return Err(LexError::UnexpectedChar(
                     ch,
@@ -212,4 +282,62 @@ pub fn lex(file: &File) -> Result<TokenStream, LexError> {
     }
 
     Ok(TokenStream { tokens })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lex, LexError, TokenKind};
+    use crate::source::{File, FileId};
+    use std::path::PathBuf;
+
+    fn test_file(text: &str) -> File {
+        File {
+            id: FileId(1),
+            path: PathBuf::from("test.mars"),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn lexes_commas_in_lists() {
+        let file = test_file(r#"[ "a", "b" ]"#);
+        let stream = lex(&file).unwrap();
+        let kinds: Vec<_> = stream.tokens.into_iter().map(|token| token.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::LBracket,
+                TokenKind::SingleLineString,
+                TokenKind::Comma,
+                TokenKind::SingleLineString,
+                TokenKind::RBracket,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_definition_keyword() {
+        let file = test_file("definition compact_hausdorff_space {}");
+        let stream = lex(&file).unwrap();
+        assert_eq!(stream.tokens[0].kind, TokenKind::Definition);
+    }
+
+    #[test]
+    fn lexes_semver_as_single_token() {
+        let file = test_file("version: 1.0.0;");
+        let stream = lex(&file).unwrap();
+        let kinds: Vec<_> = stream.tokens.into_iter().map(|token| token.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![TokenKind::Version, TokenKind::Colon, TokenKind::Semver, TokenKind::Semicolon]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_semver() {
+        for text in ["1.0", "1.0.0.1", "1..0", "1.0.a", "1a"] {
+            let file = test_file(text);
+            assert!(matches!(lex(&file), Err(LexError::InvalidSemver(_))), "{text}");
+        }
+    }
 }
