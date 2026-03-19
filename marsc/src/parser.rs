@@ -60,6 +60,16 @@ enum ParseError {
     InvalidRichText {
         message: &'static str,
     },
+    MissingRequiredField {
+        field: &'static str,
+    },
+    DuplicateField {
+        field: &'static str,
+    },
+    InvalidFieldValue {
+        field: &'static str,
+        message: &'static str,
+    },
 }
 
 fn expect_token_kind<'a>(
@@ -268,8 +278,43 @@ fn parse_rich_text(text: &str) -> Result<RichText, ParseError> {
     Ok(RichText { components })
 }
 
-fn parse_proof(source_manager: &SourceManager, token_stream: &mut TokenStream) -> Result<ProofNode, ParseError> {
-    // TODO: better pattern.
+/// Parses a single `field_name: value;` entry.
+///
+/// Returns `(field_kind, value_token)`, where:
+/// - `field_kind` is the token kind of the field name keyword or identifier
+/// - `value_token` is the raw token for the field value, to be decoded by the caller
+fn parse_field(token_stream: &mut TokenStream) -> Result<(TokenKind, Token), ParseError> {
+    let field_token = token_stream.next().ok_or(ParseError::UnexpectedEof {
+        expected_kind: TokenKind::Ident,
+        context: Some("expected field name"),
+    })?;
+    let field_kind = field_token.kind.clone();
+
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::Colon,
+        Some("expected `:` after field name"),
+    )?;
+
+    let value_token = token_stream.next().ok_or(ParseError::UnexpectedEof {
+        expected_kind: TokenKind::Ident,
+        context: Some("expected field value"),
+    })?
+    .clone();
+
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::Semicolon,
+        Some("expected `;` after field value"),
+    )?;
+
+    Ok((field_kind, value_token))
+}
+
+fn parse_proof(
+    source_manager: &SourceManager,
+    token_stream: &mut TokenStream,
+) -> Result<ProofNode, ParseError> {
     _ = expect_token_kind(
         token_stream.next(),
         TokenKind::Proof,
@@ -281,14 +326,69 @@ fn parse_proof(source_manager: &SourceManager, token_stream: &mut TokenStream) -
         TokenKind::LBrace,
         None,
     )?;
-    todo!()
+
+    let mut parsed_kind: Option<ProofKind> = None;
+    let mut parsed_content: Option<RichText> = None;
+
+    loop {
+        match token_stream.peek() {
+            Some(token) if token.kind == TokenKind::RBrace => {
+                _ = token_stream.next();
+                break;
+            }
+            Some(_) => {}
+            None => {
+                return Err(ParseError::UnexpectedEof {
+                    expected_kind: TokenKind::RBrace,
+                    context: Some("expected `}` to close proof"),
+                })
+            }
+        }
+
+        let (field_kind, value_token) = parse_field(token_stream)?;
+
+        match field_kind {
+            TokenKind::Kind => {
+                if parsed_kind.is_some() {
+                    return Err(ParseError::DuplicateField { field: "kind" });
+                }
+                let kind = parse_string_literal(source_manager, &value_token)?;
+                if kind != "text" {
+                    return Err(ParseError::InvalidFieldValue {
+                        field: "kind",
+                        message: "proof kind must be \"text\"",
+                    });
+                }
+                parsed_kind = Some(ProofKind::Text(RichText {
+                    components: Vec::new(),
+                }));
+            }
+            TokenKind::Content => {
+                if parsed_content.is_some() {
+                    return Err(ParseError::DuplicateField { field: "content" });
+                }
+                let text = parse_string_literal(source_manager, &value_token)?;
+                parsed_content = Some(parse_rich_text(&text)?);
+            }
+            _ => {}
+        }
+    }
+
+    match (parsed_kind, parsed_content) {
+        (Some(ProofKind::Text(_)), Some(content)) => Ok(ProofNode {
+            name,
+            kind: ProofKind::Text(content),
+        }),
+        (None, _) => Err(ParseError::MissingRequiredField { field: "kind" }),
+        (_, None) => Err(ParseError::MissingRequiredField { field: "content" }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_qualified_name, parse_rich_text, parse_string_literal, ParseError, RichText,
-        RichTextComponent, RichTextReservedFormKind,
+        parse_proof, parse_qualified_name, parse_rich_text, parse_string_literal, ParseError,
+        ProofKind, RichText, RichTextComponent, RichTextReservedFormKind,
     };
     use crate::lexer::{lex, TokenStream};
     use crate::source::SourceManager;
@@ -435,6 +535,85 @@ mod tests {
             parse_rich_text("\\mars_macro{common_ref"),
             Err(ParseError::InvalidRichText {
                 message: "unterminated reserved rich text form",
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_proof_accepts_kind_then_content() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            "proof sample_theorem::basic_proof { kind: \"text\"; content: \"See \\\\mars_def{metric_space}.\"; }",
+        );
+
+        let proof = parse_proof(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(proof.name.parts, vec!["sample_theorem", "basic_proof"]);
+        assert_eq!(
+            proof.kind,
+            ProofKind::Text(RichText {
+                components: vec![
+                    RichTextComponent::Raw("See ".to_owned()),
+                    RichTextComponent::ReservedForm {
+                        kind: RichTextReservedFormKind::Def,
+                        identifier: "metric_space".to_owned(),
+                    },
+                    RichTextComponent::Raw(".".to_owned()),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn parse_proof_accepts_content_then_kind() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            "proof sample_theorem::basic_proof { content: \"Body\"; kind: \"text\"; }",
+        );
+
+        let proof = parse_proof(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(proof.name.parts, vec!["sample_theorem", "basic_proof"]);
+        assert_eq!(
+            proof.kind,
+            ProofKind::Text(RichText {
+                components: vec![RichTextComponent::Raw("Body".to_owned())],
+            })
+        );
+    }
+
+    #[test]
+    fn parse_proof_rejects_missing_content() {
+        let (source_manager, mut token_stream) =
+            lex_test_input("proof sample_theorem::basic_proof { kind: \"text\"; }");
+
+        assert!(matches!(
+            parse_proof(&source_manager, &mut token_stream),
+            Err(ParseError::MissingRequiredField { field: "content" })
+        ));
+    }
+
+    #[test]
+    fn parse_proof_rejects_duplicate_kind() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            "proof sample_theorem::basic_proof { kind: \"text\"; kind: \"text\"; content: \"Body\"; }",
+        );
+
+        assert!(matches!(
+            parse_proof(&source_manager, &mut token_stream),
+            Err(ParseError::DuplicateField { field: "kind" })
+        ));
+    }
+
+    #[test]
+    fn parse_proof_rejects_non_text_kind() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            "proof sample_theorem::basic_proof { kind: \"latex\"; content: \"Body\"; }",
+        );
+
+        assert!(matches!(
+            parse_proof(&source_manager, &mut token_stream),
+            Err(ParseError::InvalidFieldValue {
+                field: "kind",
+                message: "proof kind must be \"text\"",
             })
         ));
     }
