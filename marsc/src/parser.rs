@@ -2,16 +2,19 @@ use crate::lexer::{Token, TokenKind, TokenStream};
 use crate::source::{SourceManager, Span};
 
 /// Representation of an identifier like `Foo::Bar::Baz`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct QualifiedName {
     parts: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RichTextReservedFormKind {
     Def,
     Thm,
     Macro,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RichTextComponent {
     Raw(String),
     ReservedForm {
@@ -22,14 +25,17 @@ enum RichTextComponent {
 
 /// Parsed MArS-style rich text, e.g. supporting LaTeX-style math and MArS special
 /// forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RichText {
     components: Vec<RichTextComponent>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ProofKind {
     Text(RichText),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProofNode {
     name: QualifiedName,
     kind: ProofKind,
@@ -50,6 +56,9 @@ enum ParseError {
     InvalidStringTokenKind {
         found: TokenKind,
         span: Span,
+    },
+    InvalidRichText {
+        message: &'static str,
     },
 }
 
@@ -189,6 +198,76 @@ fn parse_string_literal(
     }
 }
 
+fn flush_raw_component(components: &mut Vec<RichTextComponent>, current_raw: &mut String) {
+    if !current_raw.is_empty() {
+        components.push(RichTextComponent::Raw(std::mem::take(current_raw)));
+    }
+}
+
+fn parse_reserved_form(text: &str) -> Result<Option<(RichTextReservedFormKind, String, usize)>, ParseError> {
+    let (kind, prefix_len) = if text.starts_with("\\mars_def{") {
+        (RichTextReservedFormKind::Def, "\\mars_def{".len())
+    } else if text.starts_with("\\mars_thm{") {
+        (RichTextReservedFormKind::Thm, "\\mars_thm{".len())
+    } else if text.starts_with("\\mars_macro{") {
+        (RichTextReservedFormKind::Macro, "\\mars_macro{".len())
+    } else if text.starts_with("\\mars_") {
+        return Err(ParseError::InvalidRichText {
+            message: "unknown reserved rich text form",
+        });
+    } else {
+        return Ok(None);
+    };
+
+    let mut depth = 1usize;
+    let mut argument = String::new();
+
+    for (offset, ch) in text[prefix_len..].char_indices() {
+        match ch {
+            '{' => {
+                depth += 1;
+                argument.push(ch);
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(Some((kind, argument, prefix_len + offset + ch.len_utf8())));
+                }
+                argument.push(ch);
+            }
+            _ => argument.push(ch),
+        }
+    }
+
+    Err(ParseError::InvalidRichText {
+        message: "unterminated reserved rich text form",
+    })
+}
+
+fn parse_rich_text(text: &str) -> Result<RichText, ParseError> {
+    let mut components = Vec::new();
+    let mut current_raw = String::new();
+    let mut offset = 0usize;
+
+    while offset < text.len() {
+        let rest = &text[offset..];
+
+        if let Some((kind, identifier, consumed_len)) = parse_reserved_form(rest)? {
+            flush_raw_component(&mut components, &mut current_raw);
+            components.push(RichTextComponent::ReservedForm { kind, identifier });
+            offset += consumed_len;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        current_raw.push(ch);
+        offset += ch.len_utf8();
+    }
+
+    flush_raw_component(&mut components, &mut current_raw);
+    Ok(RichText { components })
+}
+
 fn parse_proof(source_manager: &SourceManager, token_stream: &mut TokenStream) -> Result<ProofNode, ParseError> {
     // TODO: better pattern.
     _ = expect_token_kind(
@@ -207,7 +286,10 @@ fn parse_proof(source_manager: &SourceManager, token_stream: &mut TokenStream) -
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_qualified_name, parse_string_literal};
+    use super::{
+        parse_qualified_name, parse_rich_text, parse_string_literal, ParseError, RichText,
+        RichTextComponent, RichTextReservedFormKind,
+    };
     use crate::lexer::{lex, TokenStream};
     use crate::source::SourceManager;
     use std::path::PathBuf;
@@ -279,5 +361,81 @@ mod tests {
             decoded,
             "Let \\(X\\) be a \\mars_def{metric_space}.\nLet \\(Y\\subseteq X\\)."
         );
+    }
+
+    #[test]
+    fn parse_rich_text_parses_known_reserved_forms() {
+        let rich_text = parse_rich_text(
+            "See \\mars_def{metric_space} and \\mars_thm{mean_value_theorem}.",
+        )
+        .unwrap();
+
+        assert_eq!(
+            rich_text,
+            RichText {
+                components: vec![
+                    RichTextComponent::Raw("See ".to_owned()),
+                    RichTextComponent::ReservedForm {
+                        kind: RichTextReservedFormKind::Def,
+                        identifier: "metric_space".to_owned(),
+                    },
+                    RichTextComponent::Raw(" and ".to_owned()),
+                    RichTextComponent::ReservedForm {
+                        kind: RichTextReservedFormKind::Thm,
+                        identifier: "mean_value_theorem".to_owned(),
+                    },
+                    RichTextComponent::Raw(".".to_owned()),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rich_text_preserves_non_mars_commands_as_raw_text() {
+        let rich_text = parse_rich_text("Let \\(X\\) and \\alpha be given.").unwrap();
+
+        assert_eq!(
+            rich_text,
+            RichText {
+                components: vec![RichTextComponent::Raw(
+                    "Let \\(X\\) and \\alpha be given.".to_owned()
+                )],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rich_text_rejects_unknown_mars_command() {
+        assert!(matches!(
+            parse_rich_text("\\mars_bad{foo}"),
+            Err(ParseError::InvalidRichText {
+                message: "unknown reserved rich text form",
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_rich_text_supports_balanced_braces_in_argument() {
+        let rich_text = parse_rich_text("\\mars_def{foo_{bar}}").unwrap();
+
+        assert_eq!(
+            rich_text,
+            RichText {
+                components: vec![RichTextComponent::ReservedForm {
+                    kind: RichTextReservedFormKind::Def,
+                    identifier: "foo_{bar}".to_owned(),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rich_text_rejects_unterminated_reserved_form() {
+        assert!(matches!(
+            parse_rich_text("\\mars_macro{common_ref"),
+            Err(ParseError::InvalidRichText {
+                message: "unterminated reserved rich text form",
+            })
+        ));
     }
 }
