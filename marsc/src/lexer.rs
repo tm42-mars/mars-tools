@@ -54,12 +54,33 @@ impl Token {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenStream {
-    pub tokens: Vec<Token>,
+    tokens: Vec<Token>,
+    next_idx: usize,
 }
 
 impl TokenStream {
     pub fn new() -> Self {
-        Self { tokens: Vec::new() }
+        Self {
+            tokens: Vec::new(),
+            next_idx: 0,
+        }
+    }
+
+    pub fn next(&mut self) -> Option<&Token> {
+        if self.next_idx < self.tokens.len() {
+            self.next_idx += 1;
+            Some(&self.tokens[self.next_idx - 1])
+        } else {
+            None
+        }
+    }
+
+    pub fn peek(&self) -> Option<&Token> {
+        if self.next_idx < self.tokens.len() {
+            Some(&self.tokens[self.next_idx])
+        } else {
+            None
+        }
     }
 }
 
@@ -350,7 +371,7 @@ pub fn lex(file: &File) -> Result<TokenStream, LexError> {
         tokens.push(token);
     }
 
-    Ok(TokenStream { tokens })
+    Ok(TokenStream { tokens, next_idx: 0 })
 }
 
 #[cfg(test)]
