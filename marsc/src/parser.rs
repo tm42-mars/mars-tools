@@ -429,12 +429,70 @@ fn parse_proof_ref_value(
     source_manager: &SourceManager,
     token_stream: &mut TokenStream,
 ) -> Result<String, ParseError> {
-    let token = expect_token_kind(
+    match token_stream.peek() {
+        Some(token) if token.kind == TokenKind::Ident => {
+            let token = token_stream.next().unwrap();
+            return Ok(source_manager.slice(token.span).to_owned());
+        }
+        Some(token) if token.kind == TokenKind::ProofRef => {}
+        Some(token) => {
+            return Err(ParseError::UnexpectedToken {
+                expected_kind: TokenKind::ProofRef,
+                context: Some("expected proof_ref object or identifier sugar"),
+                found: token.kind.clone(),
+                span: token.span,
+            })
+        }
+        None => {
+            return Err(ParseError::UnexpectedEof {
+                expected_kind: TokenKind::ProofRef,
+                context: Some("expected proof_ref object or identifier sugar"),
+            })
+        }
+    }
+
+    _ = expect_token_kind(
         token_stream.next(),
-        TokenKind::Ident,
-        Some("expected proof label"),
+        TokenKind::ProofRef,
+        Some("expected `proof_ref`"),
     )?;
-    Ok(source_manager.slice(token.span).to_owned())
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::LBrace,
+        Some("expected `{` after `proof_ref`"),
+    )?;
+
+    let mut label: Option<String> = None;
+
+    loop {
+        match token_stream.peek() {
+            Some(token) if token.kind == TokenKind::RBrace => {
+                _ = token_stream.next();
+                break;
+            }
+            Some(_) => {}
+            None => {
+                return Err(ParseError::UnexpectedEof {
+                    expected_kind: TokenKind::RBrace,
+                    context: Some("expected `}` to close proof_ref"),
+                })
+            }
+        }
+
+        let (field_kind, parsed_value) =
+            parse_field_with(token_stream, |_, ts| parse_ident_value(source_manager, ts))?;
+        match field_kind {
+            TokenKind::Label => {
+                if label.is_some() {
+                    return Err(ParseError::DuplicateField { field: "label" });
+                }
+                label = Some(parsed_value);
+            }
+            _ => {}
+        }
+    }
+
+    label.ok_or(ParseError::MissingRequiredField { field: "label" })
 }
 
 fn parse_version_value(
@@ -1208,6 +1266,40 @@ mod tests {
             parse_theorem(&source_manager, &mut token_stream),
             Err(ParseError::MissingRequiredField { field: "proofs" })
         ));
+    }
+
+    #[test]
+    fn parse_theorem_accepts_explicit_proof_ref_form() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"theorem sample_theorem {
+                names: [];
+                version: 1.0.0;
+                id: "thm-sample-theorem";
+                proofs: [ proof_ref { label: basic_proof; } ];
+                content: "A sample theorem.";
+            }"#,
+        );
+
+        let theorem = parse_theorem(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(theorem.proofs, vec!["basic_proof"]);
+    }
+
+    #[test]
+    fn parse_theorem_accepts_mixed_proof_ref_forms() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"theorem sample_theorem {
+                names: [];
+                version: 1.0.0;
+                id: "thm-sample-theorem";
+                proofs: [ basic_proof, proof_ref { label: alternate_proof; } ];
+                content: "A sample theorem.";
+            }"#,
+        );
+
+        let theorem = parse_theorem(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(theorem.proofs, vec!["basic_proof", "alternate_proof"]);
     }
 
     #[test]
