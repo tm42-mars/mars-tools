@@ -63,6 +63,16 @@ struct DefinitionNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct TheoremNode {
+    name: String,
+    names: Vec<NameNode>,
+    version: Version,
+    id: String,
+    proofs: Vec<String>,
+    content: RichText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ParseError {
     UnexpectedEof {
         expected_kind: TokenKind,
@@ -415,6 +425,18 @@ fn parse_ident_value(
     Ok(source_manager.slice(token.span).to_owned())
 }
 
+fn parse_proof_ref_value(
+    source_manager: &SourceManager,
+    token_stream: &mut TokenStream,
+) -> Result<String, ParseError> {
+    let token = expect_token_kind(
+        token_stream.next(),
+        TokenKind::Ident,
+        Some("expected proof label"),
+    )?;
+    Ok(source_manager.slice(token.span).to_owned())
+}
+
 fn parse_version_value(
     source_manager: &SourceManager,
     token_stream: &mut TokenStream,
@@ -711,12 +733,131 @@ fn parse_definition(
     })
 }
 
+fn parse_theorem(
+    source_manager: &SourceManager,
+    token_stream: &mut TokenStream,
+) -> Result<TheoremNode, ParseError> {
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::Theorem,
+        Some("expected theorem declaration"),
+    )?;
+    let name = parse_ident_value(source_manager, token_stream)?;
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::LBrace,
+        Some("expected `{` after theorem identifier"),
+    )?;
+
+    let mut names: Option<Vec<NameNode>> = None;
+    let mut version: Option<Version> = None;
+    let mut id: Option<String> = None;
+    let mut proofs: Option<Vec<String>> = None;
+    let mut content: Option<RichText> = None;
+
+    loop {
+        match token_stream.peek() {
+            Some(token) if token.kind == TokenKind::RBrace => {
+                _ = token_stream.next();
+                break;
+            }
+            Some(_) => {}
+            None => {
+                return Err(ParseError::UnexpectedEof {
+                    expected_kind: TokenKind::RBrace,
+                    context: Some("expected `}` to close theorem"),
+                })
+            }
+        }
+
+        enum TheoremFieldValue {
+            Names(Vec<NameNode>),
+            Version(Version),
+            Id(String),
+            Proofs(Vec<String>),
+            Content(RichText),
+            Ignored,
+        }
+
+        let (field_kind, parsed_value) = parse_field_with(token_stream, |field_kind, ts| {
+            match field_kind {
+                TokenKind::Names => parse_list(ts, |ts| parse_name(source_manager, ts))
+                    .map(TheoremFieldValue::Names),
+                TokenKind::Version => parse_version_value(source_manager, ts)
+                    .map(TheoremFieldValue::Version),
+                TokenKind::Id => parse_string_value(source_manager, ts).map(TheoremFieldValue::Id),
+                TokenKind::Proofs => parse_list(ts, |ts| parse_proof_ref_value(source_manager, ts))
+                    .map(TheoremFieldValue::Proofs),
+                TokenKind::Content => parse_string_value(source_manager, ts)
+                    .and_then(|text| parse_rich_text(&text))
+                    .map(TheoremFieldValue::Content),
+                _ => {
+                    let _ = ts.next().ok_or(ParseError::UnexpectedEof {
+                        expected_kind: TokenKind::Ident,
+                        context: Some("expected field value"),
+                    })?;
+                    Ok(TheoremFieldValue::Ignored)
+                }
+            }
+        })?;
+
+        match (field_kind, parsed_value) {
+            (TokenKind::Names, TheoremFieldValue::Names(parsed_names)) => {
+                if names.is_some() {
+                    return Err(ParseError::DuplicateField { field: "names" });
+                }
+                names = Some(parsed_names);
+            }
+            (TokenKind::Version, TheoremFieldValue::Version(parsed_version)) => {
+                if version.is_some() {
+                    return Err(ParseError::DuplicateField { field: "version" });
+                }
+                version = Some(parsed_version);
+            }
+            (TokenKind::Id, TheoremFieldValue::Id(parsed_id)) => {
+                if id.is_some() {
+                    return Err(ParseError::DuplicateField { field: "id" });
+                }
+                id = Some(parsed_id);
+            }
+            (TokenKind::Proofs, TheoremFieldValue::Proofs(parsed_proofs)) => {
+                if proofs.is_some() {
+                    return Err(ParseError::DuplicateField { field: "proofs" });
+                }
+                if parsed_proofs.is_empty() {
+                    return Err(ParseError::InvalidFieldValue {
+                        field: "proofs",
+                        message: "theorem proofs list must not be empty",
+                    });
+                }
+                proofs = Some(parsed_proofs);
+            }
+            (TokenKind::Content, TheoremFieldValue::Content(parsed_content)) => {
+                if content.is_some() {
+                    return Err(ParseError::DuplicateField { field: "content" });
+                }
+                content = Some(parsed_content);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(TheoremNode {
+        name,
+        names: names.ok_or(ParseError::MissingRequiredField { field: "names" })?,
+        version: version.ok_or(ParseError::MissingRequiredField { field: "version" })?,
+        id: id.ok_or(ParseError::MissingRequiredField { field: "id" })?,
+        proofs: proofs.ok_or(ParseError::MissingRequiredField { field: "proofs" })?,
+        content: content.ok_or(ParseError::MissingRequiredField { field: "content" })?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         parse_definition, parse_list, parse_name, parse_proof, parse_qualified_name,
-        parse_rich_text, parse_string_value, parse_string_literal, DefinitionNode, NameNode,
-        ParseError, Version,
+        parse_rich_text, parse_string_value, parse_string_literal, parse_theorem,
+        DefinitionNode, NameNode, ParseError, TheoremNode, Version,
         ProofKind, RichText, RichTextComponent, RichTextReservedFormKind,
     };
     use crate::lexer::{lex, TokenKind, TokenStream};
@@ -977,6 +1118,95 @@ mod tests {
                 field: "names",
                 message: "definition names list must not be empty",
             })
+        ));
+    }
+
+    #[test]
+    fn parse_theorem_accepts_empty_names_and_nonempty_proofs() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"theorem sample_theorem {
+                names: [];
+                version: 1.0.0;
+                id: "thm-sample-theorem";
+                proofs: [ basic_proof ];
+                content: "A sample theorem.";
+            }"#,
+        );
+
+        let theorem = parse_theorem(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(
+            theorem,
+            TheoremNode {
+                name: "sample_theorem".to_owned(),
+                names: vec![],
+                version: Version {
+                    major: 1,
+                    minor: 0,
+                    patch: 0,
+                },
+                id: "thm-sample-theorem".to_owned(),
+                proofs: vec!["basic_proof".to_owned()],
+                content: RichText {
+                    components: vec![RichTextComponent::Raw("A sample theorem.".to_owned())],
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn parse_theorem_ignores_unknown_future_fields() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"theorem sample_theorem {
+                names: [];
+                version: 1.0.0;
+                id: "thm-sample-theorem";
+                proofs: [ basic_proof ];
+                provenance: "future-version-field";
+                content: "A sample theorem.";
+            }"#,
+        );
+
+        let theorem = parse_theorem(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(theorem.proofs, vec!["basic_proof"]);
+    }
+
+    #[test]
+    fn parse_theorem_rejects_empty_proofs_list() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"theorem sample_theorem {
+                names: [];
+                version: 1.0.0;
+                id: "thm-sample-theorem";
+                proofs: [];
+                content: "A sample theorem.";
+            }"#,
+        );
+
+        assert!(matches!(
+            parse_theorem(&source_manager, &mut token_stream),
+            Err(ParseError::InvalidFieldValue {
+                field: "proofs",
+                message: "theorem proofs list must not be empty",
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_theorem_rejects_missing_required_field() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"theorem sample_theorem {
+                names: [];
+                version: 1.0.0;
+                id: "thm-sample-theorem";
+                content: "A sample theorem.";
+            }"#,
+        );
+
+        assert!(matches!(
+            parse_theorem(&source_manager, &mut token_stream),
+            Err(ParseError::MissingRequiredField { field: "proofs" })
         ));
     }
 
