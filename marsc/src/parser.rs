@@ -285,10 +285,17 @@ fn parse_rich_text(text: &str) -> Result<RichText, ParseError> {
 
 /// Parses a single `field_name: value;` entry.
 ///
-/// Returns `(field_kind, value_token)`, where:
+/// Returns `(field_kind, parsed_value)`, where:
 /// - `field_kind` is the token kind of the field name keyword or identifier
-/// - `value_token` is the raw token for the field value, to be decoded by the caller
-fn parse_field(token_stream: &mut TokenStream) -> Result<(TokenKind, Token), ParseError> {
+/// - `parsed_value` is produced by `parse_value`, which receives `field_kind`
+///   plus the live token stream positioned at the field value
+fn parse_field_with<T, F>(
+    token_stream: &mut TokenStream,
+    mut parse_value: F,
+) -> Result<(TokenKind, T), ParseError>
+where
+    F: FnMut(TokenKind, &mut TokenStream) -> Result<T, ParseError>,
+{
     let field_token = token_stream.next().ok_or(ParseError::UnexpectedEof {
         expected_kind: TokenKind::Ident,
         context: Some("expected field name"),
@@ -301,11 +308,7 @@ fn parse_field(token_stream: &mut TokenStream) -> Result<(TokenKind, Token), Par
         Some("expected `:` after field name"),
     )?;
 
-    let value_token = token_stream.next().ok_or(ParseError::UnexpectedEof {
-        expected_kind: TokenKind::Ident,
-        context: Some("expected field value"),
-    })?
-    .clone();
+    let parsed_value = parse_value(field_kind.clone(), token_stream)?;
 
     _ = expect_token_kind(
         token_stream.next(),
@@ -313,7 +316,7 @@ fn parse_field(token_stream: &mut TokenStream) -> Result<(TokenKind, Token), Par
         Some("expected `;` after field value"),
     )?;
 
-    Ok((field_kind, value_token))
+    Ok((field_kind, parsed_value))
 }
 
 fn parse_list<T, F>(
@@ -444,13 +447,14 @@ fn parse_name(
             }
         }
 
-        let (field_kind, value_token) = parse_field(token_stream)?;
+        let (field_kind, parsed_value) =
+            parse_field_with(token_stream, |_, ts| parse_string_value(source_manager, ts))?;
         match field_kind {
             TokenKind::Text => {
                 if text.is_some() {
                     return Err(ParseError::DuplicateField { field: "text" });
                 }
-                text = Some(parse_string_literal(source_manager, &value_token)?);
+                text = Some(parsed_value);
             }
             _ => {}
         }
@@ -495,14 +499,33 @@ fn parse_proof(
             }
         }
 
-        let (field_kind, value_token) = parse_field(token_stream)?;
+        enum ProofFieldValue {
+            Kind(String),
+            Content(RichText),
+            Ignored,
+        }
 
-        match field_kind {
-            TokenKind::Kind => {
+        let (field_kind, parsed_value) = parse_field_with(token_stream, |field_kind, ts| {
+            match field_kind {
+                TokenKind::Kind => parse_string_value(source_manager, ts).map(ProofFieldValue::Kind),
+                TokenKind::Content => parse_string_value(source_manager, ts)
+                    .and_then(|text| parse_rich_text(&text))
+                    .map(ProofFieldValue::Content),
+                _ => {
+                    let _ = ts.next().ok_or(ParseError::UnexpectedEof {
+                        expected_kind: TokenKind::Ident,
+                        context: Some("expected field value"),
+                    })?;
+                    Ok(ProofFieldValue::Ignored)
+                }
+            }
+        })?;
+
+        match (field_kind, parsed_value) {
+            (TokenKind::Kind, ProofFieldValue::Kind(kind)) => {
                 if parsed_kind.is_some() {
                     return Err(ParseError::DuplicateField { field: "kind" });
                 }
-                let kind = parse_string_literal(source_manager, &value_token)?;
                 if kind != "text" {
                     return Err(ParseError::InvalidFieldValue {
                         field: "kind",
@@ -513,12 +536,11 @@ fn parse_proof(
                     components: Vec::new(),
                 }));
             }
-            TokenKind::Content => {
+            (TokenKind::Content, ProofFieldValue::Content(content)) => {
                 if parsed_content.is_some() {
                     return Err(ParseError::DuplicateField { field: "content" });
                 }
-                let text = parse_string_literal(source_manager, &value_token)?;
-                parsed_content = Some(parse_rich_text(&text)?);
+                parsed_content = Some(content);
             }
             _ => {}
         }
