@@ -8,6 +8,11 @@ struct QualifiedName {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct NameNode {
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RichTextReservedFormKind {
     Def,
     Thm,
@@ -311,6 +316,151 @@ fn parse_field(token_stream: &mut TokenStream) -> Result<(TokenKind, Token), Par
     Ok((field_kind, value_token))
 }
 
+fn parse_list<T, F>(
+    token_stream: &mut TokenStream,
+    mut parse_item: F,
+) -> Result<Vec<T>, ParseError>
+where
+    F: FnMut(&mut TokenStream) -> Result<T, ParseError>,
+{
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::LBracket,
+        Some("expected `[` to start list"),
+    )?;
+
+    let mut items = Vec::new();
+
+    loop {
+        match token_stream.peek() {
+            Some(token) if token.kind == TokenKind::RBracket => {
+                _ = token_stream.next();
+                break;
+            }
+            Some(_) => {}
+            None => {
+                return Err(ParseError::UnexpectedEof {
+                    expected_kind: TokenKind::RBracket,
+                    context: Some("expected `]` to close list"),
+                })
+            }
+        }
+
+        items.push(parse_item(token_stream)?);
+
+        match token_stream.peek() {
+            Some(token) if token.kind == TokenKind::Comma => {
+                _ = token_stream.next();
+            }
+            Some(token) if token.kind == TokenKind::RBracket => {}
+            Some(token) => {
+                return Err(ParseError::UnexpectedToken {
+                    expected_kind: TokenKind::Comma,
+                    context: Some("expected `,` or `]` after list item"),
+                    found: token.kind.clone(),
+                    span: token.span,
+                })
+            }
+            None => {
+                return Err(ParseError::UnexpectedEof {
+                    expected_kind: TokenKind::RBracket,
+                    context: Some("expected `]` to close list"),
+                })
+            }
+        }
+    }
+
+    Ok(items)
+}
+
+fn parse_string_value(
+    source_manager: &SourceManager,
+    token_stream: &mut TokenStream,
+) -> Result<String, ParseError> {
+    let token = token_stream.next().ok_or(ParseError::UnexpectedEof {
+        expected_kind: TokenKind::SingleLineString,
+        context: Some("expected string value"),
+    })?;
+    parse_string_literal(source_manager, token)
+}
+
+fn parse_name(
+    source_manager: &SourceManager,
+    token_stream: &mut TokenStream,
+) -> Result<NameNode, ParseError> {
+    match token_stream.peek() {
+        Some(token)
+            if matches!(
+                token.kind,
+                TokenKind::SingleLineString | TokenKind::MultiLineString
+            ) =>
+        {
+            return Ok(NameNode {
+                text: parse_string_value(source_manager, token_stream)?,
+            });
+        }
+        Some(token) if token.kind == TokenKind::Name => {}
+        Some(token) => {
+            return Err(ParseError::UnexpectedToken {
+                expected_kind: TokenKind::Name,
+                context: Some("expected name object or string sugar"),
+                found: token.kind.clone(),
+                span: token.span,
+            })
+        }
+        None => {
+            return Err(ParseError::UnexpectedEof {
+                expected_kind: TokenKind::Name,
+                context: Some("expected name object or string sugar"),
+            })
+        }
+    }
+
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::Name,
+        Some("expected `name`"),
+    )?;
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::LBrace,
+        Some("expected `{` after `name`"),
+    )?;
+
+    let mut text: Option<String> = None;
+
+    loop {
+        match token_stream.peek() {
+            Some(token) if token.kind == TokenKind::RBrace => {
+                _ = token_stream.next();
+                break;
+            }
+            Some(_) => {}
+            None => {
+                return Err(ParseError::UnexpectedEof {
+                    expected_kind: TokenKind::RBrace,
+                    context: Some("expected `}` to close name"),
+                })
+            }
+        }
+
+        let (field_kind, value_token) = parse_field(token_stream)?;
+        match field_kind {
+            TokenKind::Text => {
+                if text.is_some() {
+                    return Err(ParseError::DuplicateField { field: "text" });
+                }
+                text = Some(parse_string_literal(source_manager, &value_token)?);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(NameNode {
+        text: text.ok_or(ParseError::MissingRequiredField { field: "text" })?,
+    })
+}
+
 fn parse_proof(
     source_manager: &SourceManager,
     token_stream: &mut TokenStream,
@@ -387,10 +537,11 @@ fn parse_proof(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_proof, parse_qualified_name, parse_rich_text, parse_string_literal, ParseError,
+        parse_list, parse_name, parse_proof, parse_qualified_name, parse_rich_text,
+        parse_string_value, parse_string_literal, NameNode, ParseError,
         ProofKind, RichText, RichTextComponent, RichTextReservedFormKind,
     };
-    use crate::lexer::{lex, TokenStream};
+    use crate::lexer::{lex, TokenKind, TokenStream};
     use crate::source::SourceManager;
     use std::path::PathBuf;
 
@@ -461,6 +612,100 @@ mod tests {
             decoded,
             "Let \\(X\\) be a \\mars_def{metric_space}.\nLet \\(Y\\subseteq X\\)."
         );
+    }
+
+    #[test]
+    fn parse_list_parses_empty_string_list() {
+        let (source_manager, mut token_stream) = lex_test_input("[]");
+
+        let items = parse_list(&mut token_stream, |ts| parse_string_value(&source_manager, ts))
+            .unwrap();
+
+        assert!(items.is_empty());
+        assert!(token_stream.peek().is_none());
+    }
+
+    #[test]
+    fn parse_list_parses_multiple_string_items() {
+        let (source_manager, mut token_stream) =
+            lex_test_input(r#"["alpha", "beta", "gamma"]"#);
+
+        let items = parse_list(&mut token_stream, |ts| parse_string_value(&source_manager, ts))
+            .unwrap();
+
+        assert_eq!(items, vec!["alpha", "beta", "gamma"]);
+        assert!(token_stream.peek().is_none());
+    }
+
+    #[test]
+    fn parse_list_rejects_missing_comma() {
+        let (source_manager, mut token_stream) = lex_test_input(r#"["alpha" "beta"]"#);
+
+        assert!(matches!(
+            parse_list(&mut token_stream, |ts| parse_string_value(&source_manager, ts)),
+            Err(ParseError::UnexpectedToken {
+                expected_kind: TokenKind::Comma,
+                context: Some("expected `,` or `]` after list item"),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_name_accepts_string_sugar() {
+        let (source_manager, mut token_stream) = lex_test_input(r#""compact Hausdorff space""#);
+
+        let name = parse_name(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(
+            name,
+            NameNode {
+                text: "compact Hausdorff space".to_owned(),
+            }
+        );
+        assert!(token_stream.peek().is_none());
+    }
+
+    #[test]
+    fn parse_name_accepts_explicit_name_object() {
+        let (source_manager, mut token_stream) =
+            lex_test_input(r#"name { text: "compact Hausdorff space"; }"#);
+
+        let name = parse_name(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(
+            name,
+            NameNode {
+                text: "compact Hausdorff space".to_owned(),
+            }
+        );
+        assert!(token_stream.peek().is_none());
+    }
+
+    #[test]
+    fn parse_name_ignores_unknown_future_fields() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"name { text: "compact Hausdorff space"; language: "en"; }"#,
+        );
+
+        let name = parse_name(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(
+            name,
+            NameNode {
+                text: "compact Hausdorff space".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_name_rejects_missing_text_field() {
+        let (source_manager, mut token_stream) = lex_test_input(r#"name { language: "en"; }"#);
+
+        assert!(matches!(
+            parse_name(&source_manager, &mut token_stream),
+            Err(ParseError::MissingRequiredField { field: "text" })
+        ));
     }
 
     #[test]
