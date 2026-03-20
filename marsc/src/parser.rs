@@ -13,6 +13,13 @@ struct NameNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct Version {
+    major: u32,
+    minor: u32,
+    patch: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RichTextReservedFormKind {
     Def,
     Thm,
@@ -44,6 +51,15 @@ enum ProofKind {
 struct ProofNode {
     name: QualifiedName,
     kind: ProofKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DefinitionNode {
+    name: String,
+    names: Vec<NameNode>,
+    version: Version,
+    id: String,
+    content: RichText,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +403,37 @@ fn parse_string_value(
     parse_string_literal(source_manager, token)
 }
 
+fn parse_ident_value(
+    source_manager: &SourceManager,
+    token_stream: &mut TokenStream,
+) -> Result<String, ParseError> {
+    let token = expect_token_kind(
+        token_stream.next(),
+        TokenKind::Ident,
+        Some("expected identifier"),
+    )?;
+    Ok(source_manager.slice(token.span).to_owned())
+}
+
+fn parse_version_value(
+    source_manager: &SourceManager,
+    token_stream: &mut TokenStream,
+) -> Result<Version, ParseError> {
+    let token = expect_token_kind(
+        token_stream.next(),
+        TokenKind::Semver,
+        Some("expected version literal"),
+    )?;
+    let text = source_manager.slice(token.span);
+    let mut parts = text.split('.');
+
+    let major = parts.next().unwrap().parse::<u32>().unwrap();
+    let minor = parts.next().unwrap().parse::<u32>().unwrap();
+    let patch = parts.next().unwrap().parse::<u32>().unwrap();
+
+    Ok(Version { major, minor, patch })
+}
+
 fn parse_name(
     source_manager: &SourceManager,
     token_stream: &mut TokenStream,
@@ -556,11 +603,120 @@ fn parse_proof(
     }
 }
 
+fn parse_definition(
+    source_manager: &SourceManager,
+    token_stream: &mut TokenStream,
+) -> Result<DefinitionNode, ParseError> {
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::Definition,
+        Some("expected definition declaration"),
+    )?;
+    let name = parse_ident_value(source_manager, token_stream)?;
+    _ = expect_token_kind(
+        token_stream.next(),
+        TokenKind::LBrace,
+        Some("expected `{` after definition identifier"),
+    )?;
+
+    let mut names: Option<Vec<NameNode>> = None;
+    let mut version: Option<Version> = None;
+    let mut id: Option<String> = None;
+    let mut content: Option<RichText> = None;
+
+    loop {
+        match token_stream.peek() {
+            Some(token) if token.kind == TokenKind::RBrace => {
+                _ = token_stream.next();
+                break;
+            }
+            Some(_) => {}
+            None => {
+                return Err(ParseError::UnexpectedEof {
+                    expected_kind: TokenKind::RBrace,
+                    context: Some("expected `}` to close definition"),
+                })
+            }
+        }
+
+        enum DefinitionFieldValue {
+            Names(Vec<NameNode>),
+            Version(Version),
+            Id(String),
+            Content(RichText),
+            Ignored,
+        }
+
+        let (field_kind, parsed_value) = parse_field_with(token_stream, |field_kind, ts| {
+            match field_kind {
+                TokenKind::Names => parse_list(ts, |ts| parse_name(source_manager, ts))
+                    .map(DefinitionFieldValue::Names),
+                TokenKind::Version => parse_version_value(source_manager, ts)
+                    .map(DefinitionFieldValue::Version),
+                TokenKind::Id => parse_string_value(source_manager, ts).map(DefinitionFieldValue::Id),
+                TokenKind::Content => parse_string_value(source_manager, ts)
+                    .and_then(|text| parse_rich_text(&text))
+                    .map(DefinitionFieldValue::Content),
+                _ => {
+                    let _ = ts.next().ok_or(ParseError::UnexpectedEof {
+                        expected_kind: TokenKind::Ident,
+                        context: Some("expected field value"),
+                    })?;
+                    Ok(DefinitionFieldValue::Ignored)
+                }
+            }
+        })?;
+
+        match (field_kind, parsed_value) {
+            (TokenKind::Names, DefinitionFieldValue::Names(parsed_names)) => {
+                if names.is_some() {
+                    return Err(ParseError::DuplicateField { field: "names" });
+                }
+                if parsed_names.is_empty() {
+                    return Err(ParseError::InvalidFieldValue {
+                        field: "names",
+                        message: "definition names list must not be empty",
+                    });
+                }
+                names = Some(parsed_names);
+            }
+            (TokenKind::Version, DefinitionFieldValue::Version(parsed_version)) => {
+                if version.is_some() {
+                    return Err(ParseError::DuplicateField { field: "version" });
+                }
+                version = Some(parsed_version);
+            }
+            (TokenKind::Id, DefinitionFieldValue::Id(parsed_id)) => {
+                if id.is_some() {
+                    return Err(ParseError::DuplicateField { field: "id" });
+                }
+                id = Some(parsed_id);
+            }
+            (TokenKind::Content, DefinitionFieldValue::Content(parsed_content)) => {
+                if content.is_some() {
+                    return Err(ParseError::DuplicateField { field: "content" });
+                }
+                content = Some(parsed_content);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(DefinitionNode {
+        name,
+        names: names.ok_or(ParseError::MissingRequiredField { field: "names" })?,
+        version: version.ok_or(ParseError::MissingRequiredField { field: "version" })?,
+        id: id.ok_or(ParseError::MissingRequiredField { field: "id" })?,
+        content: content.ok_or(ParseError::MissingRequiredField { field: "content" })?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_list, parse_name, parse_proof, parse_qualified_name, parse_rich_text,
-        parse_string_value, parse_string_literal, NameNode, ParseError,
+        parse_definition, parse_list, parse_name, parse_proof, parse_qualified_name,
+        parse_rich_text, parse_string_value, parse_string_literal, DefinitionNode, NameNode,
+        ParseError, Version,
         ProofKind, RichText, RichTextComponent, RichTextReservedFormKind,
     };
     use crate::lexer::{lex, TokenKind, TokenStream};
@@ -727,6 +883,100 @@ mod tests {
         assert!(matches!(
             parse_name(&source_manager, &mut token_stream),
             Err(ParseError::MissingRequiredField { field: "text" })
+        ));
+    }
+
+    #[test]
+    fn parse_definition_accepts_names_in_both_forms() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"definition compact_hausdorff_space {
+                names: [ "compact Hausdorff space", name { text: "CH space"; } ];
+                version: 1.0.0;
+                id: "def-compact-hausdorff-space";
+                content: "A topological space that is compact and Hausdorff.";
+            }"#,
+        );
+
+        let definition = parse_definition(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(
+            definition,
+            DefinitionNode {
+                name: "compact_hausdorff_space".to_owned(),
+                names: vec![
+                    NameNode {
+                        text: "compact Hausdorff space".to_owned(),
+                    },
+                    NameNode {
+                        text: "CH space".to_owned(),
+                    },
+                ],
+                version: Version {
+                    major: 1,
+                    minor: 0,
+                    patch: 0,
+                },
+                id: "def-compact-hausdorff-space".to_owned(),
+                content: RichText {
+                    components: vec![RichTextComponent::Raw(
+                        "A topological space that is compact and Hausdorff.".to_owned(),
+                    )],
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn parse_definition_ignores_unknown_future_fields() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"definition compact_hausdorff_space {
+                names: [ name { text: "compact Hausdorff space"; language: "en"; } ];
+                version: 1.0.0;
+                id: "def-compact-hausdorff-space";
+                provenance: "future-version-field";
+                content: "A topological space that is compact and Hausdorff.";
+            }"#,
+        );
+
+        let definition = parse_definition(&source_manager, &mut token_stream).unwrap();
+
+        assert_eq!(definition.name, "compact_hausdorff_space");
+        assert_eq!(definition.names.len(), 1);
+    }
+
+    #[test]
+    fn parse_definition_rejects_missing_required_field() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"definition compact_hausdorff_space {
+                names: [ "compact Hausdorff space" ];
+                version: 1.0.0;
+                content: "A topological space that is compact and Hausdorff.";
+            }"#,
+        );
+
+        assert!(matches!(
+            parse_definition(&source_manager, &mut token_stream),
+            Err(ParseError::MissingRequiredField { field: "id" })
+        ));
+    }
+
+    #[test]
+    fn parse_definition_rejects_empty_names_list() {
+        let (source_manager, mut token_stream) = lex_test_input(
+            r#"definition compact_hausdorff_space {
+                names: [];
+                version: 1.0.0;
+                id: "def-compact-hausdorff-space";
+                content: "A topological space that is compact and Hausdorff.";
+            }"#,
+        );
+
+        assert!(matches!(
+            parse_definition(&source_manager, &mut token_stream),
+            Err(ParseError::InvalidFieldValue {
+                field: "names",
+                message: "definition names list must not be empty",
+            })
         ));
     }
 
